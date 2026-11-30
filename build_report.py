@@ -669,10 +669,29 @@ def hiking_fitness_markup(rows, account_name, today):
     )
 
 
-def hundred_hour_project_markup(total_seconds):
+HUNDRED_HOUR_PROJECT_START = date(2026, 11, 30)
+HUNDRED_HOUR_PROJECT_GOAL_SECONDS = 100 * 3600
+
+
+def hundred_hour_project_markup(total_seconds, today):
     hours, remainder = divmod(total_seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
     total_label = f"{hours} h {minutes:02d} m {seconds:02d} s"
+    if today < HUNDRED_HOUR_PROJECT_START:
+        estimate = "Est: available after the project starts."
+    elif total_seconds >= HUNDRED_HOUR_PROJECT_GOAL_SECONDS:
+        estimate = "100-hour goal completed."
+    elif total_seconds == 0:
+        estimate = "Est: not yet available (no time recorded)."
+    else:
+        days = (today - HUNDRED_HOUR_PROJECT_START).days + 1
+        remaining = HUNDRED_HOUR_PROJECT_GOAL_SECONDS - total_seconds
+        days_remaining = (remaining * days + total_seconds - 1) // total_seconds
+        if days_remaining > (date.max - today).days:
+            estimate = "Est: beyond year 9999 at the current pace."
+        else:
+            completion_date = today + timedelta(days=days_remaining)
+            estimate = f"Est: {completion_date.strftime('%d %b %Y')}"
     squares = "".join(
         f'<span class="hundred-hour-square" style="grid-row: {10 - index // 10}; grid-column: {index % 10 + 1}; --fill: {min(3600, max(0, total_seconds - index * 3600)) / 36:.6f}%" aria-hidden="true"></span>'
         for index in range(100)
@@ -680,7 +699,8 @@ def hundred_hour_project_markup(total_seconds):
     return (
         '<article class="summary-card hundred-hour-card">'
         "<h3>100 hour project</h3>"
-        f'<p class="goal-message">{total_label} / 100 h</p>'
+        f'<p class="goal-message hundred-hour-dates"><span>Start: {HUNDRED_HOUR_PROJECT_START.strftime("%d %b %Y")}</span>'
+        f'<span>{estimate}</span></p>'
         f'<div class="hundred-hour-grid" role="img" aria-label="{total_label} of 100 hours completed">{squares}</div>'
         "</article>"
     )
@@ -2377,7 +2397,7 @@ def fetch_rows(connection):
         return cursor.fetchall()
 
 
-def fetch_hundred_hour_project_seconds(connection):
+def fetch_hundred_hour_project_seconds(connection, today):
     with connection.cursor() as cursor:
         cursor.execute(
             """
@@ -2388,8 +2408,9 @@ def fetch_hundred_hour_project_seconds(connection):
             WHERE u.account_name = %s
               AND LOWER(TRIM(a.activity_type)) = %s
               AND LOWER(TRIM(a.activity_name)) = %s
+              AND a.start_time::date BETWEEN %s AND %s
             """,
-            ("manga", "other", "100 hour project"),
+            ("manga", "other", "100 hour project", HUNDRED_HOUR_PROJECT_START, today),
         )
         return cursor.fetchone()[0]
 
@@ -2565,7 +2586,7 @@ def _render_single_user(
         summary_cards.append(
             '<div class="hiking-card-pair">'
             + hiking_card
-            + hundred_hour_project_markup(project_seconds)
+            + hundred_hour_project_markup(project_seconds, today)
             + "</div>"
         )
     else:
@@ -2734,8 +2755,9 @@ def _render_single_user(
         .run-scatter-card {{ grid-column: span 2; }}
         .hiking-card-pair {{ display: grid; gap: 1rem; grid-column: 1 / -1; grid-template-columns: repeat(4, minmax(0, 1fr)); min-width: 0; }}
         .hiking-card-pair > .summary-card {{ grid-column: span 2; }}
+        .hundred-hour-dates {{ display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; }}
         .hundred-hour-grid {{ aspect-ratio: 1; display: grid; gap: 3px; grid-template-columns: repeat(10, minmax(0, 1fr)); grid-template-rows: repeat(10, minmax(0, 1fr)); margin-top: 1rem; width: 100%; }}
-        .hundred-hour-square {{ background: linear-gradient(to top, var(--teal) var(--fill), var(--line) var(--fill)); display: block; min-height: 0; min-width: 0; }}
+        .hundred-hour-square {{ background: linear-gradient(to top, var(--teal) var(--fill), #dedfd6 var(--fill)); display: block; min-height: 0; min-width: 0; }}
         .pace-hr-card {{ grid-column: 1 / -1; }}
         .summary-card[hidden] {{ display: none; }}
         .card-toggle-row {{ grid-column: 1 / -1; }}
@@ -3182,9 +3204,11 @@ def main():
             derived_data = {}
     try:
         ensure_schema(connection)
+        generated_at = datetime.now(REPORT_TIMEZONE)
         report = render(
             fetch_rows(connection),
-            fetch_hundred_hour_project_seconds(connection),
+            fetch_hundred_hour_project_seconds(connection, generated_at.date()),
+            generated_at=generated_at,
             local_raw_root=ROOT / "local_data" if args.local_raw else None,
             derived_data=derived_data,
         )
