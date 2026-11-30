@@ -489,16 +489,11 @@ HIKING_FITNESS_WEEKS = 12
 HIKING_GOAL_WEIGHT_KG = 15
 HIKING_GOAL_KM = 20
 HIKING_GOAL_HOURS = 4
-HIKING_WEIGHT_STEP_KG = 2
-HIKING_DISTANCE_STEP = 1.10
-HIKING_HOLD_WEEK_EVERY = 4
-HIKING_LOAD_JUMP = 1.10
 
 
 def hiking_weekly_summary(rows):
-    """Per week: best rucking hike (highest average of weight % and distance %,
-    each as a percentage of the hiking goal) plus total km x kg load."""
-    weeks = [{"best": None, "load": 0.0, "count": 0} for _ in range(HIKING_FITNESS_WEEKS)]
+    """Return each week's best rucking hike by average weight and distance progress."""
+    weeks = [{"best": None} for _ in range(HIKING_FITNESS_WEEKS)]
     for row in rows:
         week_index = (row[0] - HIKING_FITNESS_START).days // 7
         if not 0 <= week_index < HIKING_FITNESS_WEEKS:
@@ -517,96 +512,15 @@ def hiking_weekly_summary(rows):
                 "km": distance_km,
                 "seconds": seconds,
                 "kg": weight_kg,
-                "weight_pct": weight_pct,
-                "distance_pct": distance_pct,
-                "overall_pct": (weight_pct + distance_pct) / 2,
+                "score": (weight_pct + distance_pct) / 2,
             }
             week = weeks[week_index]
-            week["load"] += distance_km * weight_kg
-            week["count"] += 1
-            if week["best"] is None or candidate["overall_pct"] > week["best"]["overall_pct"]:
+            if week["best"] is None or candidate["score"] > week["best"]["score"]:
                 week["best"] = candidate
     return weeks
 
 
-def hiking_optimal_path(start_index, weight_pct, distance_pct, interval):
-    """Weekly (weight %, distance %) if one factor is stepped up every `interval`
-    weeks from the first hike: weight +2 kg and distance +10% alternately, with
-    every 4th week held. Returns None for weeks before the first hike."""
-    weight_step = HIKING_WEIGHT_STEP_KG / HIKING_GOAL_WEIGHT_KG * 100
-    path = [None] * HIKING_FITNESS_WEEKS
-    steps = 0
-    for index in range(start_index, HIKING_FITNESS_WEEKS):
-        offset = index - start_index
-        is_step_week = (
-            offset > 0
-            and offset % interval == 0
-            and offset % HIKING_HOLD_WEEK_EVERY != HIKING_HOLD_WEEK_EVERY - 1
-        )
-        if is_step_week:
-            if weight_pct < 100 and (steps % 2 == 0 or distance_pct >= 100):
-                weight_pct = min(100, weight_pct + weight_step)
-                steps += 1
-            elif distance_pct < 100:
-                distance_pct = min(100, distance_pct * HIKING_DISTANCE_STEP)
-                steps += 1
-        path[index] = (weight_pct, distance_pct)
-    return path
-
-
-def hiking_optimal_band(weeks):
-    """(fast, slow) optimal paths, or (None, None) before any hike is logged."""
-    start_index = next((i for i, week in enumerate(weeks) if week["best"]), None)
-    if start_index is None:
-        return None, None
-    base = weeks[start_index]["best"]
-    return tuple(
-        hiking_optimal_path(start_index, base["weight_pct"], base["distance_pct"], interval)
-        for interval in (1, 2)
-    )
-
-
-def hiking_chart_layout(week_starts, y_title, percent=True):
-    layout = {
-        "margin": {"l": 52, "r": 12, "t": 12, "b": 48},
-        "paper_bgcolor": "rgba(0,0,0,0)",
-        "plot_bgcolor": "rgba(0,0,0,0)",
-        "font": {"family": "DM Sans, sans-serif", "color": "#171b19"},
-        "bargap": 0.25,
-        "showlegend": False,
-        "xaxis": {
-            "type": "date", "tickformat": "%d %b",
-            "tickvals": [week.isoformat() for week in week_starts],
-            "title": "Week starting", "showgrid": False, "fixedrange": True,
-        },
-        "yaxis": {
-            "title": y_title, "gridcolor": "#cfd1c6", "zeroline": False, "fixedrange": True,
-            **({"range": [0, 105], "ticksuffix": "%"} if percent else {"rangemode": "tozero"}),
-        },
-    }
-    if percent:
-        layout["shapes"] = [{
-            "type": "line", "xref": "paper", "x0": 0, "x1": 1, "yref": "y", "y0": 100, "y1": 100,
-            "line": {"color": "rgba(80, 87, 82, 0.6)", "width": 1, "dash": "dash"},
-        }]
-    return layout
-
-
-def hiking_band_traces(x, fast, slow, color_rgb, name):
-    """Shaded area between the fast and slow optimal progression paths."""
-    lower = [round(min(a, b), 1) if a is not None else None for a, b in zip(fast, slow)]
-    upper = [round(max(a, b), 1) if a is not None else None for a, b in zip(fast, slow)]
-    invisible = {"color": "rgba(0,0,0,0)", "width": 0, "shape": "hv"}
-    return [
-        {"type": "scatter", "mode": "lines", "x": x, "y": lower, "line": invisible,
-         "hoverinfo": "skip", "showlegend": False, "connectgaps": False},
-        {"type": "scatter", "mode": "lines", "x": x, "y": upper, "line": invisible,
-         "fill": "tonexty", "fillcolor": f"rgba({color_rgb},0.2)", "name": name,
-         "hoverinfo": "skip", "connectgaps": False},
-    ]
-
-
-def hiking_fitness_markup(rows, account_name):
+def hiking_fitness_markup(rows, account_name, today):
     week_starts = [
         HIKING_FITNESS_START + timedelta(weeks=index)
         for index in range(HIKING_FITNESS_WEEKS)
@@ -614,110 +528,120 @@ def hiking_fitness_markup(rows, account_name):
     weeks = hiking_weekly_summary(rows)
     best = [week["best"] for week in weeks]
     x = [week.isoformat() for week in week_starts]
+    latest_ruck = next(
+        (
+            (row[0], activity)
+            for row in sorted(rows, key=lambda row: row[0], reverse=True)
+            if row[0] <= today
+            for activity in reversed(row[6])
+            if str(activity.get("sport", "")).lower() == "rucking"
+        ),
+        None,
+    )
     customdata = [
         [
             week.strftime("%d %b"),
             f"{hike['km']:.2f}",
-            format_run_duration(hike["seconds"]),
             f"{hike['kg']:g}",
-            round(hike["weight_pct"]),
-            round(hike["distance_pct"]),
-        ] if hike else [week.strftime("%d %b"), "", "", "", 0, 0]
+            format_run_duration(hike["seconds"]),
+        ] if hike else [week.strftime("%d %b"), "", "", ""]
         for week, hike in zip(week_starts, best)
     ]
-    fast, slow = hiking_optimal_band(weeks)
-    if fast is None:
-        fast = slow = [None] * HIKING_FITNESS_WEEKS
-
-    def path_values(index):
-        return (
-            [step[index] if step else None for step in fast],
-            [step[index] if step else None for step in slow],
-        )
-
-    def average_values(paths):
-        return [(step[0] + step[1]) / 2 if step else None for step in paths]
 
     def chart_config(data, layout):
         return {"data": data, "layout": layout, "config": {"responsive": True, "displayModeBar": False}}
 
-    legend_layout = {
+    chart_layout = {
+        "margin": {"l": 56, "r": 64, "t": 56, "b": 48},
+        "paper_bgcolor": "rgba(0,0,0,0)",
+        "plot_bgcolor": "rgba(0,0,0,0)",
+        "font": {"family": "DM Sans, sans-serif", "color": "#171b19"},
         "showlegend": True,
         "legend": {"orientation": "h", "x": 0, "y": 1.0, "yanchor": "bottom", "font": {"size": 10}},
-        "margin": {"l": 52, "r": 12, "t": 56, "b": 48},
+        "xaxis": {
+            "type": "date",
+            "tickformat": "%d %b",
+            "tickvals": x[::2],
+            "title": "Week starting",
+            "showgrid": False,
+            "fixedrange": True,
+        },
+        "yaxis": {
+            "title": "Weight (kg)",
+            "range": [0, 15],
+            "gridcolor": "#cfd1c6",
+            "zeroline": False,
+            "fixedrange": True,
+        },
+        "yaxis2": {
+            "title": "Distance (km)",
+            "overlaying": "y",
+            "side": "right",
+            "range": [0, 20],
+            "showgrid": False,
+            "zeroline": False,
+            "fixedrange": True,
+        },
     }
-    hover_hike = "Best hike: %{customdata[1]} km · %{customdata[2]} · %{customdata[3]} kg"
-    overall = chart_config(
-        hiking_band_traces(x, average_values(fast), average_values(slow), "53,80,112", "Optimal range")
-        + [{
-            "type": "scatter", "mode": "lines+markers", "name": "Overall", "x": x,
-            "y": [round(hike["overall_pct"], 1) if hike else None for hike in best],
-            "customdata": customdata,
-            "line": {"color": "#355070", "width": 2}, "marker": {"color": "#355070", "size": 8},
-            "connectgaps": False,
-            "hovertemplate": (
-                "Week of %{customdata[0]}<br>Overall: %{y:.0f}%<br>"
-                "Weight %{customdata[4]}% · distance %{customdata[5]}%<br>"
-                f"{hover_hike}<extra></extra>"
-            ),
-        }],
-        {**hiking_chart_layout(week_starts, "Overall progress"), **legend_layout},
-    )
-    factor_traces = []
-    for name, key, index, color, color_rgb in (
-        ("Weight", "weight_pct", 0, "#755d8a", "117,93,138"),
-        ("Distance / time", "distance_pct", 1, "#1b6c68", "27,108,104"),
-    ):
-        factor_fast, factor_slow = path_values(index)
-        factor_traces += hiking_band_traces(x, factor_fast, factor_slow, color_rgb, f"{name} optimal range")
-        factor_traces.append({
-            "type": "scatter", "mode": "lines+markers", "name": name, "x": x,
-            "y": [round(hike[key], 1) if hike else None for hike in best],
-            "customdata": customdata,
-            "line": {"color": color, "width": 2}, "marker": {"color": color, "size": 8},
-            "connectgaps": False,
-            "hovertemplate": (
-                f"Week of %{{customdata[0]}}<br>{name}: %{{y:.0f}}%<br>"
-                f"{hover_hike}<extra></extra>"
-            ),
-        })
-    factors = chart_config(
-        factor_traces, {**hiking_chart_layout(week_starts, "% of goal"), **legend_layout}
-    )
-
-    load_notes = []
-    previous_hike = None
-    for index, week in enumerate(weeks):
-        notes = []
-        previous_load = weeks[index - 1]["load"] if index else 0
-        if previous_load and week["load"] > previous_load * HIKING_LOAD_JUMP:
-            notes.append(f"Load up {round((week['load'] / previous_load - 1) * 100)}% on last week")
-        hike = week["best"]
-        if hike and previous_hike and (
-            hike["weight_pct"] > previous_hike["weight_pct"] + 0.5
-            and hike["distance_pct"] > previous_hike["distance_pct"] + 0.5
+    bands = []
+    if latest_ruck:
+        ruck_date, activity = latest_ruck
+        ruck_week = ruck_date - timedelta(days=ruck_date.weekday())
+        for label, value, axis, color in (
+            ("Weight", float(activity.get("ruck_weight_kg") or 0), "y", "117,93,138"),
+            ("Distance", float(activity.get("distance_meters") or 0) / 1000, "y2", "27,108,104"),
         ):
-            notes.append("Weight and distance both up on the last hike")
-        if hike:
-            previous_hike = hike
-        load_notes.append(notes)
-    load = chart_config(
-        [{
-            "type": "bar", "x": x,
-            "y": [round(week["load"], 1) for week in weeks],
-            "customdata": [
-                [week_start.strftime("%d %b"), week["count"], "; ".join(notes) or "No flags"]
-                for week_start, week, notes in zip(week_starts, weeks, load_notes)
-            ],
-            "marker": {"color": ["#c8872d" if notes else "#755d8a" for notes in load_notes]},
-            "hovertemplate": (
-                "Week of %{customdata[0]}<br>Load: %{y:.1f} km × kg<br>"
-                "Rucks: %{customdata[1]}<br>%{customdata[2]}<extra></extra>"
-            ),
-        }],
-        {**hiking_chart_layout(week_starts, "km × kg", percent=False),
-         **({"yaxis": {**hiking_chart_layout(week_starts, "km × kg", percent=False)["yaxis"], "range": [0, 1]}}
-            if not any(week["load"] for week in weeks) else {})},
+            if value <= 0:
+                continue
+            offsets = [(week - ruck_week).days // 7 for week in week_starts]
+            lower = [value if offset >= 0 else None for offset in offsets]
+            upper = [value * 1.15 ** offset if offset >= 0 else None for offset in offsets]
+            bands.extend([
+                {
+                    "type": "scatter", "mode": "lines", "x": x, "y": lower, "yaxis": axis,
+                    "line": {"width": 0}, "hoverinfo": "skip", "showlegend": False,
+                },
+                {
+                    "type": "scatter", "mode": "lines", "x": x, "y": upper, "yaxis": axis,
+                    "line": {"width": 0}, "fill": "tonexty", "fillcolor": f"rgba({color},0.2)",
+                    "name": f"{label} 0–15% range", "hoverinfo": "skip", "showlegend": False,
+                },
+            ])
+    weight_and_distance = chart_config(
+        bands + [
+            {
+                "type": "scatter",
+                "mode": "lines+markers",
+                "name": "Weight (kg)",
+                "x": x,
+                "y": [hike["kg"] if hike else None for hike in best],
+                "customdata": customdata,
+                "line": {"color": "#755d8a", "width": 2},
+                "marker": {"color": "#755d8a", "size": 8},
+                "connectgaps": False,
+                "hovertemplate": (
+                    "Week of %{customdata[0]}<br>Weight: %{y:.1f} kg<br>"
+                    "Distance: %{customdata[1]} km<br>Duration: %{customdata[3]}<extra></extra>"
+                ),
+            },
+            {
+                "type": "scatter",
+                "mode": "lines+markers",
+                "name": "Distance (km)",
+                "x": x,
+                "y": [hike["km"] if hike else None for hike in best],
+                "yaxis": "y2",
+                "customdata": customdata,
+                "line": {"color": "#1b6c68", "width": 2},
+                "marker": {"color": "#1b6c68", "size": 8},
+                "connectgaps": False,
+                "hovertemplate": (
+                    "Week of %{customdata[0]}<br>Distance: %{y:.2f} km<br>"
+                    "Weight: %{customdata[2]} kg<br>Duration: %{customdata[3]}<extra></extra>"
+                ),
+            },
+        ],
+        chart_layout,
     )
 
     def chart(suffix, config, label):
@@ -731,20 +655,29 @@ def hiking_fitness_markup(rows, account_name):
         '<article class="summary-card run-scatter-card hiking-fitness-card">'
         "<h3>Hiking Fitness</h3>"
         f'<p class="goal-message">Goal: {HIKING_GOAL_KM} km or {HIKING_GOAL_HOURS} h carrying {HIKING_GOAL_WEIGHT_KG} kg. '
-        "Each week is scored on its best rucking hike (weeks start Monday). "
-        "Weight % is kg ÷ 15; distance % is the higher of km ÷ 20 or hours ÷ 4.</p>"
-        '<h4 class="hiking-chart-title">Overall progress</h4>'
-        + chart("overall", overall, "Weekly overall rucking progress towards goal, with the optimal progression range")
-        + '<p class="goal-message">Average of weight % and distance %. The shaded area is where you should be '
-        f"if you step up one factor every 1–2 weeks (alternating weight +{HIKING_WEIGHT_STEP_KG} kg and distance "
-        f"+{round((HIKING_DISTANCE_STEP - 1) * 100)}%), holding every {HIKING_HOLD_WEEK_EVERY}th week, starting from your first hike.</p>"
+        "Each week shows its best rucking hike, selected by progress toward both goals (weeks start Monday).</p>"
         '<h4 class="hiking-chart-title">Weight and distance</h4>'
-        + chart("factors", factors, "Weekly rucking weight and distance progress with optimal ranges")
-        + '<h4 class="hiking-chart-title">Weekly load</h4>'
-        + chart("load", load, "Weekly rucking load, kilometres multiplied by kilograms")
-        + f'<p class="goal-message">Total km × kg for the week. Orange bars flag a rise of more than '
-        f"{round((HIKING_LOAD_JUMP - 1) * 100)}% on the previous week, or a hike where weight and distance both "
-        "rose together.</p>"
+        + chart("factors", weight_and_distance, "Weekly best rucking hike weight in kilograms and distance in kilometres")
+        + (
+            f'<p class="goal-message">Shaded ranges show 0–15% compounded weekly from the latest ruck '
+            f"({format_date(latest_ruck[0])}), using the matching line colours for values greater than zero. "
+            "Values above 15 kg or 20 km are outside the chart.</p>"
+            if latest_ruck else
+            '<p class="goal-message">Progression ranges appear after a ruck is recorded.</p>'
+        )
+        + "</article>"
+    )
+
+
+def hundred_hour_project_markup():
+    squares = "".join(
+        '<span class="hundred-hour-square" aria-hidden="true"></span>'
+        for _ in range(100)
+    )
+    return (
+        '<article class="summary-card hundred-hour-card">'
+        "<h3>100 hour project</h3>"
+        f'<div class="hundred-hour-grid" role="img" aria-label="10 by 10 grid of 100 squares">{squares}</div>'
         "</article>"
     )
 
@@ -2605,7 +2538,16 @@ def _render_single_user(
     #     summary_cards.append(recent_cycling_markup(rows, today))
     # summary_cards.append(daily_distance_markup(rows, today, account_name))  # Korea Walking Fun card hidden
     summary_cards.append(run_scatter_markup(rows, today))
-    summary_cards.append(hiking_fitness_markup(rows, account_name))
+    hiking_card = hiking_fitness_markup(rows, account_name, today)
+    if account_name == "manga":
+        summary_cards.append(
+            '<div class="hiking-card-pair">'
+            + hiking_card
+            + hundred_hour_project_markup()
+            + "</div>"
+        )
+    else:
+        summary_cards.append(hiking_card)
     if annual_points is None:
         summary_cards.append(
             collapsible_card_markup(
@@ -2768,6 +2710,10 @@ def _render_single_user(
         .zone-legend-row strong {{ font: 600 0.68rem "Space Grotesk", sans-serif; }}
         .zone-legend-row small {{ color: var(--muted); font-size: 0.64rem; }}
         .run-scatter-card {{ grid-column: span 2; }}
+        .hiking-card-pair {{ display: grid; gap: 1rem; grid-column: 1 / -1; grid-template-columns: repeat(4, minmax(0, 1fr)); min-width: 0; }}
+        .hiking-card-pair > .summary-card {{ grid-column: span 2; }}
+        .hundred-hour-grid {{ aspect-ratio: 1; display: grid; gap: 3px; grid-template-columns: repeat(10, minmax(0, 1fr)); grid-template-rows: repeat(10, minmax(0, 1fr)); margin-top: 1rem; width: 100%; }}
+        .hundred-hour-square {{ background: var(--line); display: block; min-height: 0; min-width: 0; }}
         .pace-hr-card {{ grid-column: 1 / -1; }}
         .summary-card[hidden] {{ display: none; }}
         .card-toggle-row {{ grid-column: 1 / -1; }}
@@ -2778,7 +2724,7 @@ def _render_single_user(
         .plotly-pace-chart {{ min-height: 22rem; width: 100%; }}
         .plotly-run-scatter-chart {{ flex: 1 1 auto; min-height: 22rem; min-width: 0; width: 100%; }}
         .plotly-daily-distance-chart {{ height: 18rem; min-width: 0; width: 100%; }}
-        .plotly-hiking-fitness-chart {{ height: 16rem; min-width: 0; width: 100%; }}
+        .plotly-hiking-fitness-chart {{ height: 18rem; min-width: 0; width: 100%; }}
         .hiking-chart-title {{ font: 700 0.78rem "DM Sans", sans-serif; letter-spacing: 0.04em; margin: 1.2rem 0 0.3rem; text-transform: uppercase; }}
         .lagged-pace-hr-card .pace-hr-legend {{ font-size: 0.82rem; gap: 0.9rem 1.2rem; margin-top: 0.8rem; }}
         .lagged-pace-hr-card .pace-hr-legend label {{ cursor: pointer; min-height: 1.6rem; }}
@@ -2880,6 +2826,7 @@ def _render_single_user(
         @media (max-width: 900px) {{
             .summary-grid, .shared-progress-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
             .pyramid-pair {{ grid-template-columns: 1fr; }}
+            .hiking-card-pair {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
         }}
         @media (max-width: 520px) {{
             .page {{ padding-top: 1.5rem; }}

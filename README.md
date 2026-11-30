@@ -79,6 +79,10 @@ Choose each account's cards in `GOAL_CARD_VIEWS` in [report_config.py](report_co
 
 Use an empty tuple, such as `"manga": ()`, to hide all goal cards for that account. The current setup gives manga the 150-minute running goal and chips the four-run goal; both accounts see the strength goal and the intensity pyramid.
 
+Manga's At a glance page also has a **100 hour project** card beside Hiking Fitness. It displays 100 empty squares in a responsive 10 × 10 grid with 3-pixel gaps; the grid is visual only and does not track hours.
+
+The Hiking Fitness chart shades 0–15% compounded weekly progression ranges from the latest recorded ruck, separately for weight and distance when the starting value is above zero. Values above the chart's 15 kg and 20 km axis limits are not visible.
+
 ## Adaptive Pixel Trail
 
 The **Adaptive Pixel Trail** in the report's At a glance section is a 28-day visual of training consistency. Each small square is a day and also a seed in a small, recoverable garden. It is designed to make momentum and return-to-training visible without treating missed sessions as failure.
