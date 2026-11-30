@@ -79,7 +79,7 @@ Choose each account's cards in `GOAL_CARD_VIEWS` in [report_config.py](report_co
 
 Use an empty tuple, such as `"manga": ()`, to hide all goal cards for that account. The current setup gives manga the 150-minute running goal and chips the four-run goal; both accounts see the strength goal and the intensity pyramid.
 
-Manga's At a glance page also has a **100 hour project** card beside Hiking Fitness. It displays 100 empty squares in a responsive 10 × 10 grid with 3-pixel gaps; the grid is visual only and does not track hours.
+Manga's **100 hour project** card beside Hiking Fitness totals all database activities of type `other` named `100 hour project` (case-insensitive). Each square represents one hour; squares fill left to right from the bottom row upwards, with partial hours filling a square from bottom to top. The total uses elapsed duration, falling back to recorded activity duration when unavailable, and the grid caps at 100 hours.
 
 The Hiking Fitness chart shades 0–15% compounded weekly progression ranges from the latest recorded ruck, separately for weight and distance when the starting value is above zero. Values above the chart's 15 kg and 20 km axis limits are not visible.
 

@@ -669,15 +669,19 @@ def hiking_fitness_markup(rows, account_name, today):
     )
 
 
-def hundred_hour_project_markup():
+def hundred_hour_project_markup(total_seconds):
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    total_label = f"{hours} h {minutes:02d} m {seconds:02d} s"
     squares = "".join(
-        '<span class="hundred-hour-square" aria-hidden="true"></span>'
-        for _ in range(100)
+        f'<span class="hundred-hour-square" style="grid-row: {10 - index // 10}; grid-column: {index % 10 + 1}; --fill: {min(3600, max(0, total_seconds - index * 3600)) / 36:.6f}%" aria-hidden="true"></span>'
+        for index in range(100)
     )
     return (
         '<article class="summary-card hundred-hour-card">'
         "<h3>100 hour project</h3>"
-        f'<div class="hundred-hour-grid" role="img" aria-label="10 by 10 grid of 100 squares">{squares}</div>'
+        f'<p class="goal-message">{total_label} / 100 h</p>'
+        f'<div class="hundred-hour-grid" role="img" aria-label="{total_label} of 100 hours completed">{squares}</div>'
         "</article>"
     )
 
@@ -2373,6 +2377,23 @@ def fetch_rows(connection):
         return cursor.fetchall()
 
 
+def fetch_hundred_hour_project_seconds(connection):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT COALESCE(SUM(GREATEST(0, COALESCE(a.elapsed_duration_seconds,
+                                                    a.moving_duration_seconds, 0))), 0)
+            FROM activities AS a
+            JOIN users AS u ON u.id = a.user_id
+            WHERE u.account_name = %s
+              AND LOWER(TRIM(a.activity_type)) = %s
+              AND LOWER(TRIM(a.activity_name)) = %s
+            """,
+            ("manga", "other", "100 hour project"),
+        )
+        return cursor.fetchone()[0]
+
+
 def ruck_pace_seconds_per_km(activity):
     average_speed = float(activity.get("average_speed") or 0)
     if average_speed > 0:
@@ -2508,6 +2529,7 @@ def _render_single_user(
     completed_by_account,
     completed_by_account_yesterday,
     generated_at,
+    project_seconds,
     annual_points=None,
     lagged_annual_points=None,
     efficiency_stats=None,
@@ -2543,7 +2565,7 @@ def _render_single_user(
         summary_cards.append(
             '<div class="hiking-card-pair">'
             + hiking_card
-            + hundred_hour_project_markup()
+            + hundred_hour_project_markup(project_seconds)
             + "</div>"
         )
     else:
@@ -2713,7 +2735,7 @@ def _render_single_user(
         .hiking-card-pair {{ display: grid; gap: 1rem; grid-column: 1 / -1; grid-template-columns: repeat(4, minmax(0, 1fr)); min-width: 0; }}
         .hiking-card-pair > .summary-card {{ grid-column: span 2; }}
         .hundred-hour-grid {{ aspect-ratio: 1; display: grid; gap: 3px; grid-template-columns: repeat(10, minmax(0, 1fr)); grid-template-rows: repeat(10, minmax(0, 1fr)); margin-top: 1rem; width: 100%; }}
-        .hundred-hour-square {{ background: var(--line); display: block; min-height: 0; min-width: 0; }}
+        .hundred-hour-square {{ background: linear-gradient(to top, var(--teal) var(--fill), var(--line) var(--fill)); display: block; min-height: 0; min-width: 0; }}
         .pace-hr-card {{ grid-column: 1 / -1; }}
         .summary-card[hidden] {{ display: none; }}
         .card-toggle-row {{ grid-column: 1 / -1; }}
@@ -2899,7 +2921,7 @@ def _render_single_user(
 """
 
 
-def render(rows, generated_at=None, local_raw_root=None, derived_data=None):
+def render(rows, project_seconds, generated_at=None, local_raw_root=None, derived_data=None):
     generated_at = generated_at or datetime.now(REPORT_TIMEZONE)
     if generated_at.tzinfo is None:
         generated_at = generated_at.replace(tzinfo=REPORT_TIMEZONE)
@@ -2974,6 +2996,7 @@ def render(rows, generated_at=None, local_raw_root=None, derived_data=None):
                 completed_by_account,
                 completed_by_account_yesterday,
                 generated_at,
+                project_seconds,
                 local_points.get(account_name),
                 local_lagged_points.get(account_name),
                 None,
@@ -3161,6 +3184,7 @@ def main():
         ensure_schema(connection)
         report = render(
             fetch_rows(connection),
+            fetch_hundred_hour_project_seconds(connection),
             local_raw_root=ROOT / "local_data" if args.local_raw else None,
             derived_data=derived_data,
         )
