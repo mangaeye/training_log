@@ -16,7 +16,7 @@ from report_config import GOAL_CARD_VIEWS, INTENSITY_GOAL_MINUTES, LONG_RUN_EPOC
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "site" / "index.html"
 DERIVED_DATA = ROOT / "site" / "report_data.json"
-ROUTE_KML = ROOT / "route.kml"
+ROUTE_KML = ROOT / "muctovenice.kml"
 ACCOUNT_NAMES = ("manga", "chips")
 # Zone stacks for the intensity pyramid: bottom stack fills up from the base,
 # top stack fills down from the apex. Each tuple is (label, color), ordered
