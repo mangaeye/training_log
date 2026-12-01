@@ -2401,8 +2401,7 @@ def fetch_hundred_hour_project_seconds(connection, today):
     with connection.cursor() as cursor:
         cursor.execute(
             """
-            SELECT COALESCE(SUM(GREATEST(0, COALESCE(a.elapsed_duration_seconds,
-                                                    a.moving_duration_seconds, 0))), 0)
+            SELECT COALESCE(SUM(GREATEST(0, COALESCE(a.moving_duration_seconds, 0))), 0)
             FROM activities AS a
             JOIN users AS u ON u.id = a.user_id
             WHERE u.account_name = %s

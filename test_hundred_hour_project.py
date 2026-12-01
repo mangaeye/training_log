@@ -1,12 +1,27 @@
 import re
 import unittest
 from datetime import date, datetime
+from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
-from build_report import hundred_hour_project_markup, render
+from build_report import fetch_hundred_hour_project_seconds, hundred_hour_project_markup, render
 
 
 class HundredHourProjectTests(unittest.TestCase):
+    def test_project_total_uses_moving_duration(self):
+        connection = MagicMock()
+        cursor = MagicMock()
+        cursor.__enter__.return_value = cursor
+        cursor.fetchone.return_value = (5400,)
+        connection.cursor.return_value = cursor
+
+        total = fetch_hundred_hour_project_seconds(connection, date(2026, 12, 1))
+
+        query = cursor.execute.call_args.args[0]
+        self.assertIn("a.moving_duration_seconds", query)
+        self.assertNotIn("elapsed_duration_seconds", query)
+        self.assertEqual(total, 5400)
+
     def test_fill_progress_including_partial_hour(self):
         for seconds, expected in (
             (0, (0, 0, 0)),
