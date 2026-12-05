@@ -671,9 +671,62 @@ def hiking_fitness_markup(rows, account_name, today):
 
 HUNDRED_HOUR_PROJECT_START = date(2026, 11, 30)
 HUNDRED_HOUR_PROJECT_GOAL_SECONDS = 100 * 3600
+HUNDRED_HOUR_SESSION_COLORS = ("#1b6c68", "#d2691e", "#755d8a", "#3869a5", "#a53f30", "#678044")
 
 
-def hundred_hour_project_markup(total_seconds, today):
+def hundred_hour_weekly_markup(sessions, today):
+    if today < HUNDRED_HOUR_PROJECT_START:
+        return ""
+    first_monday = HUNDRED_HOUR_PROJECT_START - timedelta(days=HUNDRED_HOUR_PROJECT_START.weekday())
+    current_monday = today - timedelta(days=today.weekday())
+    weeks = {
+        first_monday + timedelta(weeks=offset): []
+        for offset in range((current_monday - first_monday).days // 7 + 1)
+    }
+    for session_date, seconds in sessions:
+        if HUNDRED_HOUR_PROJECT_START <= session_date <= today and seconds > 0:
+            monday = session_date - timedelta(days=session_date.weekday())
+            weeks[monday].append((session_date, seconds))
+
+    max_seconds = max((sum(seconds for _, seconds in week) for week in weeks.values()), default=0)
+
+    items = []
+    for monday in sorted(weeks, reverse=True):
+        week = weeks[monday]
+        week_seconds = sum(seconds for _, seconds in week)
+        if week_seconds:
+            segments = []
+            labels = []
+            for index, (session_date, seconds) in enumerate(week):
+                label = f"{session_date.strftime('%d %b %Y')}: {format_hours_minutes(seconds)}"
+                labels.append(label)
+                segments.append(
+                    f'<span class="zone-segment" style="background: {HUNDRED_HOUR_SESSION_COLORS[index % len(HUNDRED_HOUR_SESSION_COLORS)]}; '
+                    f'width: {seconds / week_seconds * 100:.4f}%" title="{label}"></span>'
+                )
+            bar = (
+                f'<span class="zone-bar hundred-hour-week-bar" role="img" '
+                f'aria-label="{html.escape("; ".join(labels))}" '
+                f'style="width: {week_seconds / max_seconds * 100:.4f}%">{"".join(segments)}</span>'
+            )
+        else:
+            empty_label = "No sessions yet this week" if monday == current_monday else "No sessions recorded this week"
+            bar = (
+                '<span class="zone-bar zone-bar-unavailable" '
+                f'title="{empty_label}" aria-label="{empty_label}"></span>'
+            )
+        label = "Current Week" if monday == current_monday else f"Week {monday.isocalendar().week}"
+        items.append(
+            f'<div class="recent-intensity-week"><strong>{label}</strong>{bar}'
+            f'<small class="recent-intensity-total">{format_hours_minutes(week_seconds)}</small></div>'
+        )
+    return (
+        '<h4 class="hundred-hour-week-heading">Weekly sessions</h4>'
+        f'<div class="recent-intensity-list">{"".join(items)}</div>'
+    )
+
+
+def hundred_hour_project_markup(total_seconds, today, recent_seconds=0, sessions=()):
     hours, remainder = divmod(total_seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
     total_label = f"{hours} h {minutes:02d} m {seconds:02d} s"
@@ -692,16 +745,35 @@ def hundred_hour_project_markup(total_seconds, today):
         else:
             completion_date = today + timedelta(days=days_remaining)
             estimate = f"Est: {completion_date.strftime('%d %b %Y')}"
-    squares = "".join(
-        f'<span class="hundred-hour-square" style="grid-row: {10 - index // 10}; grid-column: {index % 10 + 1}; --fill: {min(3600, max(0, total_seconds - index * 3600)) / 36:.6f}%" aria-hidden="true"></span>'
-        for index in range(100)
-    )
+    squares = []
+    recent_completed = 0
+    for index in range(100):
+        filled = min(3600, max(0, total_seconds - index * 3600))
+        title = ""
+        if 0 < filled < 3600:
+            accrued_minutes, accrued_seconds = divmod(filled, 60)
+            remaining_minutes, remaining_seconds = divmod(3600 - filled, 60)
+            title = (
+                f' title="{accrued_minutes} min {accrued_seconds:02d} sec accrued; '
+                f'{remaining_minutes} min {remaining_seconds:02d} sec needed to fill"'
+            )
+        elif filled == 3600 and total_seconds - recent_seconds < (index + 1) * 3600:
+            recent_completed += 1
+        squares.append(
+            f'<span class="hundred-hour-square" style="grid-row: {10 - index // 10}; grid-column: {index % 10 + 1}; --fill: {filled / 36:.6f}%"{title} aria-hidden="true"></span>'
+        )
+    recent_hours, recent_remainder = divmod(recent_seconds, 3600)
+    recent_minutes, recent_seconds_part = divmod(recent_remainder, 60)
+    recent_label = f"{recent_completed} square{'s' if recent_completed != 1 else ''} completed"
     return (
         '<article class="summary-card hundred-hour-card">'
         "<h3>100 hour project</h3>"
         f'<p class="goal-message hundred-hour-dates"><span>Start: {HUNDRED_HOUR_PROJECT_START.strftime("%d %b %Y")}</span>'
         f'<span>{estimate}</span></p>'
-        f'<div class="hundred-hour-grid" role="img" aria-label="{total_label} of 100 hours completed">{squares}</div>'
+        f'<div class="hundred-hour-grid" role="img" aria-label="{total_label} of 100 hours completed; {recent_label} in the last 7 days">{"".join(squares)}</div>'
+        f'<p class="goal-message">Last 7 days: {recent_hours} h {recent_minutes:02d} m {recent_seconds_part:02d} s added. '
+        f'{recent_label}.</p>'
+        f'{hundred_hour_weekly_markup(sessions, today)}'
         "</article>"
     )
 
@@ -2397,21 +2469,26 @@ def fetch_rows(connection):
         return cursor.fetchall()
 
 
-def fetch_hundred_hour_project_seconds(connection, today):
+def fetch_hundred_hour_project_progress(connection, today):
     with connection.cursor() as cursor:
         cursor.execute(
             """
-            SELECT COALESCE(SUM(GREATEST(0, COALESCE(a.moving_duration_seconds, 0))), 0)
+            SELECT a.start_time::date, GREATEST(0, COALESCE(a.moving_duration_seconds, 0))
             FROM activities AS a
             JOIN users AS u ON u.id = a.user_id
             WHERE u.account_name = %s
               AND LOWER(TRIM(a.activity_type)) = %s
               AND LOWER(TRIM(a.activity_name)) = %s
               AND a.start_time::date BETWEEN %s AND %s
+            ORDER BY a.start_time, a.id
             """,
             ("manga", "other", "100 hour project", HUNDRED_HOUR_PROJECT_START, today),
         )
-        return cursor.fetchone()[0]
+        sessions = cursor.fetchall()
+        total_seconds = sum(seconds for _, seconds in sessions)
+        recent_start = today - timedelta(days=6)
+        recent_seconds = sum(seconds for day, seconds in sessions if day >= recent_start)
+        return total_seconds, recent_seconds, sessions
 
 
 def ruck_pace_seconds_per_km(activity):
@@ -2554,6 +2631,8 @@ def _render_single_user(
     lagged_annual_points=None,
     efficiency_stats=None,
     annual_summary=None,
+    project_recent_seconds=0,
+    project_sessions=(),
 ):
     today = generated_at.date()
     current_monday = today - timedelta(days=today.weekday())
@@ -2585,7 +2664,7 @@ def _render_single_user(
         summary_cards.append(
             '<div class="hiking-card-pair">'
             + hiking_card
-            + hundred_hour_project_markup(project_seconds, today)
+            + hundred_hour_project_markup(project_seconds, today, project_recent_seconds, project_sessions)
             + "</div>"
         )
     else:
@@ -2756,7 +2835,9 @@ def _render_single_user(
         .hiking-card-pair > .summary-card {{ grid-column: span 2; }}
         .hundred-hour-dates {{ display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; }}
         .hundred-hour-grid {{ aspect-ratio: 1; display: grid; gap: 3px; grid-template-columns: repeat(10, minmax(0, 1fr)); grid-template-rows: repeat(10, minmax(0, 1fr)); margin-top: 1rem; width: 100%; }}
-        .hundred-hour-square {{ background: linear-gradient(to top, var(--teal) var(--fill), #dedfd6 var(--fill)); display: block; min-height: 0; min-width: 0; }}
+        .hundred-hour-square {{ background: linear-gradient(to top, var(--teal) var(--fill), #dedbd2 var(--fill)); display: block; min-height: 0; min-width: 0; }}
+        .hundred-hour-week-heading {{ font: 700 0.78rem "DM Sans", sans-serif; margin: 1rem 0 0; }}
+        .hundred-hour-week-bar .zone-segment {{ flex-shrink: 0; min-width: 0; }}
         .pace-hr-card {{ grid-column: 1 / -1; }}
         .summary-card[hidden] {{ display: none; }}
         .card-toggle-row {{ grid-column: 1 / -1; }}
@@ -2942,7 +3023,8 @@ def _render_single_user(
 """
 
 
-def render(rows, project_seconds, generated_at=None, local_raw_root=None, derived_data=None):
+def render(rows, project_seconds, generated_at=None, local_raw_root=None, derived_data=None,
+           project_recent_seconds=0, project_sessions=()):
     generated_at = generated_at or datetime.now(REPORT_TIMEZONE)
     if generated_at.tzinfo is None:
         generated_at = generated_at.replace(tzinfo=REPORT_TIMEZONE)
@@ -3022,6 +3104,8 @@ def render(rows, project_seconds, generated_at=None, local_raw_root=None, derive
                 local_lagged_points.get(account_name),
                 None,
                 local_summaries.get(account_name),
+                project_recent_seconds=project_recent_seconds,
+                project_sessions=project_sessions,
             )
                 for account_name, account_rows in rows_by_account.items()
         ]
@@ -3204,12 +3288,17 @@ def main():
     try:
         ensure_schema(connection)
         generated_at = datetime.now(REPORT_TIMEZONE)
+        project_seconds, project_recent_seconds, project_sessions = fetch_hundred_hour_project_progress(
+            connection, generated_at.date()
+        )
         report = render(
             fetch_rows(connection),
-            fetch_hundred_hour_project_seconds(connection, generated_at.date()),
+            project_seconds,
             generated_at=generated_at,
             local_raw_root=ROOT / "local_data" if args.local_raw else None,
             derived_data=derived_data,
+            project_recent_seconds=project_recent_seconds,
+            project_sessions=project_sessions,
         )
     finally:
         connection.close()
