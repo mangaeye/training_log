@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,8 @@ from garminconnect import (
     GarminConnectConnectionError,
     GarminConnectTooManyRequestsError,
 )
+
+from report_config import REPORT_TIMEZONE
 
 ROOT = Path(__file__).resolve().parent
 logging.getLogger("garminconnect").setLevel(logging.CRITICAL)
@@ -591,6 +593,8 @@ def sync_account(
     end_date: date,
     resync: bool = False,
     save_details: bool = False,
+    *,
+    today: date,
 ):
     garmin = init_garmin(account_name)
     if garmin is None:
@@ -611,7 +615,6 @@ def sync_account(
             stored_statuses = existing_summary_statuses(
                 cur, user_id, start_date, end_date
             )
-            today = date.today()
             yesterday = today - timedelta(days=1)
             refresh_dates = {
                 refresh_date
@@ -688,6 +691,8 @@ def sync_range(
     end_date: date,
     resync: bool = False,
     save_details: bool = False,
+    *,
+    today: date,
 ):
     for account_name in ACCOUNT_NAMES:
         sync_account(
@@ -696,6 +701,7 @@ def sync_range(
             end_date,
             resync=resync,
             save_details=save_details,
+            today=today,
         )
 
 
@@ -721,7 +727,8 @@ def main():
     )
     args = parser.parse_args()
 
-    end_date = args.end_date or date.today()
+    today = datetime.now(REPORT_TIMEZONE).date()
+    end_date = args.end_date or today
     if args.start_date and args.days is not None:
         parser.error("use either --start-date or --days, not both")
     if args.days is not None:
@@ -739,6 +746,7 @@ def main():
             end_date,
             resync=args.resync,
             save_details=args.save_details,
+            today=today,
         )
     except (GarminConnectTooManyRequestsError, GarminConnectAuthenticationError) as exc:
         print(f"Garmin authentication/rate-limit error: {exc}", file=sys.stderr)

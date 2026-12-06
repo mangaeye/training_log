@@ -7,11 +7,10 @@ from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from xml.etree import ElementTree
-from zoneinfo import ZoneInfo
 
 import psycopg2
 
-from report_config import GOAL_CARD_VIEWS, INTENSITY_GOAL_MINUTES, LONG_RUN_EPOCH
+from report_config import GOAL_CARD_VIEWS, INTENSITY_GOAL_MINUTES, LONG_RUN_EPOCH, REPORT_TIMEZONE
 
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT / "site" / "index.html"
@@ -49,7 +48,6 @@ RUN_PYRAMID_EPOCH = date(2026, 8, 31)
 STRENGTH_PYRAMID_COLOR_GROUP_SIZE = 3
 RUN_PYRAMID_COLOR_GROUP_SIZE = 5
 MAX_HISTORY_WEEKS = 6
-REPORT_TIMEZONE = ZoneInfo("Australia/Melbourne")
 
 
 def load_env_file():

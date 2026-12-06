@@ -6,6 +6,9 @@ tuple to hide all goal cards for an account.
 """
 
 from datetime import date
+from zoneinfo import ZoneInfo
+
+REPORT_TIMEZONE = ZoneInfo("Australia/Melbourne")
 
 GOAL_CARD_VIEWS = {
     "manga": (),

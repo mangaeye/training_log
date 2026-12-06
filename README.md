@@ -22,6 +22,8 @@ python sync_garmin_to_supabase.py --days 7
 
 The sync upserts daily summaries, activities, sport totals, raw API payloads, and running heart-rate zone times. Garmin's native zones 1 and 2 are presented as Easy, zone 3 as Tempo, zone 4 as Threshold, and zone 5 as Above threshold. Zone times are stored as seconds in `activities.hr_zone_seconds`. It skips finalized historical dates, refreshes today on every run while the day is in progress, and finalizes yesterday once. The `daily_summaries.is_final` marker prevents repeated fetching of completed days.
 
+The sync and report use `Australia/Melbourne` to determine the current date, including on GitHub Actions runners. Explicit sync date arguments remain unchanged.
+
 Running zone data is fetched from Garmin's activity-detail endpoint when it is not already present in the activity summary. A detail-fetch failure does not prevent the activity itself from syncing. Because finalized historical dates are skipped, run an explicit historical sync range after this feature is deployed if older activities need zone data refreshed.
 
 To enrich finalized historical activities, add `--resync` to the requested date range. This is intended as a one-time backfill; normal daily syncs should continue without it:
