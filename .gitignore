@@ -5,6 +5,9 @@ Untitled-1.ipynb
 .env
 .env.example
 build_local_report.ps1
+bootstrap_chips_token.py
+bootstrap_manga_token.py
+test_bootstrap_manga_token.py
 .venv/
 site/index.html
 local_data/

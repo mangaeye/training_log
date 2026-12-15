@@ -8,7 +8,8 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "15 2,5,8,11,14,17,20,23 * * *"
+    - cron: "0 7,9,11,13,16,19,22 * * *"
+      timezone: "Australia/Melbourne"
 
 concurrency:
   group: pages
