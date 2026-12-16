@@ -3,6 +3,7 @@ import json
 import math
 import os
 import argparse
+from bisect import bisect_left
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -922,10 +923,18 @@ RUNNING_CADENCE_EXIT = 130
 RUNNING_STATE_CONFIRM_SECONDS = 10
 
 
-def local_annual_pace_points(data_root, lag_seconds=0, bucket_sizes=None):
-    series_by_account = {account: {label: {} for label, _, _ in LOCAL_YEARS} for account in ACCOUNT_NAMES}
+def local_annual_pace_points(
+    data_root, lag_seconds=0, bucket_sizes=None, *,
+    monthly_activity_types=None, through_date=None,
+):
+    monthly = monthly_activity_types is not None
+    accounts = ("manga",) if monthly else ACCOUNT_NAMES
+    series_by_account = {
+        account: {} if monthly else {label: {} for label, _, _ in LOCAL_YEARS}
+        for account in accounts
+    }
     details_root = data_root / "garmin_details"
-    for account in ACCOUNT_NAMES:
+    for account in accounts:
         account_root = details_root / account
         if not account_root.is_dir():
             continue
@@ -936,17 +945,30 @@ def local_annual_pace_points(data_root, lag_seconds=0, bucket_sizes=None):
                 activity_date = date.fromisoformat(date_dir.name)
             except ValueError:
                 continue
-            year = next(
-                (label for label, year_value, _ in LOCAL_YEARS
-                 if activity_date.year == year_value),
-                None,
-            )
-            if year is None:
-                continue
+            if monthly:
+                if activity_date < date(2026, 1, 1) or (through_date and activity_date > through_date):
+                    continue
+                year = activity_date.strftime("%Y-%m")
+            else:
+                year = next(
+                    (label for label, year_value, _ in LOCAL_YEARS
+                     if activity_date.year == year_value),
+                    None,
+                )
+                if year is None:
+                    continue
             for detail_path in date_dir.glob("*.json"):
+                if monthly:
+                    activity_type = monthly_activity_types.get(detail_path.stem)
+                    if activity_type is None:
+                        raise ValueError(f"No activity type found in Supabase for local detail file {detail_path}.")
+                    if activity_type.lower() != "running":
+                        continue
                 try:
                     details = json.loads(detail_path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
+                    if monthly:
+                        raise
                     continue
                 descriptors = details.get("metricDescriptors") or []
                 indexes = {
@@ -959,15 +981,35 @@ def local_annual_pace_points(data_root, lag_seconds=0, bucket_sizes=None):
                 speed_index = indexes.get("directSpeed")
                 cadence_index = indexes.get("directDoubleCadence")
                 distance_index = indexes.get("sumDistance")
+                duration_index = indexes.get("sumDuration")
                 metrics = [
                     item.get("metrics")
                     for item in details.get("activityDetailMetrics", [])
                     if isinstance(item, dict) and isinstance(item.get("metrics"), list)
                 ]
                 if hr_index is None or timestamp_index is None or not metrics:
+                    if monthly:
+                        raise ValueError(f"Running activity detail lacks heart rate or timestamps: {detail_path}")
                     continue
                 if speed_index is None and distance_index is None:
+                    if monthly:
+                        raise ValueError(f"Running activity detail lacks speed and distance: {detail_path}")
                     continue
+                if monthly:
+                    if cadence_index is None:
+                        raise ValueError(f"Running activity detail has no cadence metric: {detail_path}")
+                    if duration_index is None:
+                        raise ValueError(f"Running activity detail has no duration metric: {detail_path}")
+                    durations = [
+                        float(sample[duration_index])
+                        for sample in metrics
+                        if len(sample) > duration_index
+                        and isinstance(sample[duration_index], (int, float))
+                    ]
+                    if not durations:
+                        raise ValueError(f"Running activity detail has no duration values: {detail_path}")
+                    if max(durations) <= 20 * 60:
+                        continue
                 running_state_by_timestamp = {}
                 running_state = False
                 cadence_above_seconds = 0.0
@@ -1008,7 +1050,8 @@ def local_annual_pace_points(data_root, lag_seconds=0, bucket_sizes=None):
                     except (TypeError, ValueError):
                         continue
                     running_state_by_timestamp[timestamp] = (heart_rate, running_state)
-                buckets = series_by_account[account][year]
+                timestamps = sorted(running_state_by_timestamp) if monthly and lag_seconds else ()
+                buckets = series_by_account[account].setdefault(year, {})
                 previous_interval = 1.0
                 previous_distance = None
                 start_timestamp = None
@@ -1020,6 +1063,7 @@ def local_annual_pace_points(data_root, lag_seconds=0, bucket_sizes=None):
                             speed_index,
                             cadence_index,
                             distance_index,
+                            duration_index if monthly else None,
                         )
                         if index is not None
                     )
@@ -1057,26 +1101,41 @@ def local_annual_pace_points(data_root, lag_seconds=0, bucket_sizes=None):
                                 distance_delta = max(0.0, distance - previous_distance)
                             previous_distance = distance
                     pace_seconds_per_km = 1000 / distance_delta if distance_delta else 0
+                    if monthly and distance_delta:
+                        pace_seconds_per_km *= interval
                     running_state = running_state_by_timestamp.get(timestamp, (heart_rate, False))[1]
+                    if monthly:
+                        try:
+                            warmup_complete = float(sample[duration_index]) >= 10 * 60
+                        except (TypeError, ValueError):
+                            continue
+                    else:
+                        warmup_complete = (timestamp - start_timestamp) / 1000 >= 180
                     if (
                         not distance_delta
                         or distance_delta <= 0
-                        or (timestamp - start_timestamp) / 1000 < 180
+                        or not warmup_complete
                         or not MIN_PACE_SECONDS_PER_KM <= pace_seconds_per_km <= MAX_PACE_SECONDS_PER_KM
                     ):
                         continue
                     if not running_state:
                         continue
                     if lag_seconds:
-                        future_timestamp = next(
-                            (
-                                future
-                                for future in running_state_by_timestamp
-                                if future >= timestamp + lag_seconds * 1000
-                                and running_state_by_timestamp[future][1]
-                            ),
-                            None,
-                        )
+                        if monthly:
+                            index = bisect_left(timestamps, timestamp + lag_seconds * 1000)
+                            while index < len(timestamps) and not running_state_by_timestamp[timestamps[index]][1]:
+                                index += 1
+                            future_timestamp = timestamps[index] if index < len(timestamps) else None
+                        else:
+                            future_timestamp = next(
+                                (
+                                    future
+                                    for future in running_state_by_timestamp
+                                    if future >= timestamp + lag_seconds * 1000
+                                    and running_state_by_timestamp[future][1]
+                                ),
+                                None,
+                            )
                         if future_timestamp is None:
                             continue
                         heart_rate = running_state_by_timestamp[future_timestamp][0]
@@ -1351,6 +1410,10 @@ def pace_by_hr_markup(
     annual_years=None,
     bucket_size=3,
     title="Pace vs Heart Rate",
+    series_definitions=None,
+    series_period="year",
+    description=None,
+    empty_message=None,
 ):
     settings = next(
         (
@@ -1405,7 +1468,8 @@ def pace_by_hr_markup(
             )
         ]
     else:
-        visible_years = set(annual_years or (label for label, _, _ in LOCAL_YEARS))
+        definitions = LOCAL_YEARS if series_definitions is None else series_definitions
+        visible_years = set(annual_years or (label for label, _, _ in definitions))
         series = [
             (
                 label,
@@ -1416,7 +1480,7 @@ def pace_by_hr_markup(
                 ],
                 color,
             )
-            for label, _, color in LOCAL_YEARS
+            for label, _, color in definitions
             if label in visible_years
             for points in [annual_points.get(label) or []]
         ]
@@ -1426,9 +1490,13 @@ def pace_by_hr_markup(
         return (
             '<article class="summary-card pace-hr-card">'
             f"<h3>{html.escape(title)}</h3>"
-            '<p class="goal-message">No detailed running pace/heart-rate data yet. '
-            "Run a <code>--resync</code> backfill to populate historical activities.</p>"
-            "</article>"
+            + (
+                f'<p class="goal-message">{html.escape(empty_message)}</p>'
+                if empty_message
+                else '<p class="goal-message">No detailed running pace/heart-rate data yet. '
+                     "Run a <code>--resync</code> backfill to populate historical activities.</p>"
+            )
+            + "</article>"
         )
 
     width, height = 340, 200
@@ -1529,9 +1597,10 @@ def pace_by_hr_markup(
             f"<h3>{html.escape(title)}</h3>"
             f'<div class="run-scatter-shell"><div class="plotly-pace-chart" '
             f'id="{chart_id}" data-plotly-config="{html.escape(plotly_data)}" '
-            'role="img" aria-label="Average running pace versus heart rate by year"></div></div>'
+            f'role="img" aria-label="Average running pace versus heart rate by {html.escape(series_period)}"></div></div>'
             f'<p class="goal-message">Average pace per {bucket_size} bpm heart-rate bucket, with zone floors marked on the horizontal axis.</p>'
-            '</article>'
+            + (f'<p class="goal-message">{html.escape(description)}</p>' if description else "")
+            + '</article>'
         )
 
     def point_position(hr, pace_seconds_per_km):
@@ -2467,6 +2536,20 @@ def fetch_rows(connection):
         return cursor.fetchall()
 
 
+def fetch_manga_activity_types(connection):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT a.garmin_activity_id, a.activity_type
+            FROM activities AS a
+            JOIN users AS u ON u.id = a.user_id
+            WHERE u.account_name = %s
+            """,
+            ("manga",),
+        )
+        return {str(activity_id): activity_type for activity_id, activity_type in cursor.fetchall()}
+
+
 def fetch_hundred_hour_project_progress(connection, today):
     with connection.cursor() as cursor:
         cursor.execute(
@@ -2631,6 +2714,7 @@ def _render_single_user(
     annual_summary=None,
     project_recent_seconds=0,
     project_sessions=(),
+    monthly_pace_points=None,
 ):
     today = generated_at.date()
     current_monday = today - timedelta(days=today.weekday())
@@ -2686,6 +2770,30 @@ def _render_single_user(
                     title="Pace vs Heart Rate",
                 ),
                 "Pace vs Heart Rate",
+            )
+        )
+    if account_name == "manga" and monthly_pace_points is not None:
+        month_definitions = [
+            (month, month, f"hsl({index * 137.508 % 360:.0f}, 65%, 40%)")
+            for index, month in enumerate(sorted(monthly_pace_points))
+        ]
+        summary_cards.append(
+            collapsible_card_markup(
+                pace_by_hr_markup(
+                    rows,
+                    today,
+                    zone_settings,
+                    monthly_pace_points,
+                    title="Monthly Pace vs Heart Rate",
+                    series_definitions=month_definitions,
+                    series_period="month",
+                    description=(
+                        "Runs over 20 minutes since 1 Jan 2026; first 10 minutes excluded. "
+                        "Heart rate is matched 10 seconds after pace."
+                    ),
+                    empty_message="No qualifying local running detail data is available.",
+                ),
+                "Monthly Pace vs Heart Rate",
             )
         )
     annual_section = (
@@ -3022,7 +3130,7 @@ def _render_single_user(
 
 
 def render(rows, project_seconds, generated_at=None, local_raw_root=None, derived_data=None,
-           project_recent_seconds=0, project_sessions=()):
+           project_recent_seconds=0, project_sessions=(), monthly_pace_points=None):
     generated_at = generated_at or datetime.now(REPORT_TIMEZONE)
     if generated_at.tzinfo is None:
         generated_at = generated_at.replace(tzinfo=REPORT_TIMEZONE)
@@ -3104,6 +3212,7 @@ def render(rows, project_seconds, generated_at=None, local_raw_root=None, derive
                 local_summaries.get(account_name),
                 project_recent_seconds=project_recent_seconds,
                 project_sessions=project_sessions,
+                monthly_pace_points=monthly_pace_points,
             )
                 for account_name, account_rows in rows_by_account.items()
         ]
@@ -3271,7 +3380,14 @@ def main():
         action="store_true",
         help="Use local_data raw detail files for annual pace data.",
     )
+    parser.add_argument(
+        "--local-monthly-pace",
+        action="store_true",
+        help="Add manga's private monthly pace chart to a report under local_site.",
+    )
     args = parser.parse_args()
+    if args.local_monthly_pace and not args.output.resolve().is_relative_to((ROOT / "local_site").resolve()):
+        parser.error("--local-monthly-pace requires an output path inside local_site")
     load_env_file()
     database_url = os.getenv("SUPABASE_DB_URL")
     if not database_url:
@@ -3289,6 +3405,15 @@ def main():
         project_seconds, project_recent_seconds, project_sessions = fetch_hundred_hour_project_progress(
             connection, generated_at.date()
         )
+        monthly_pace_points = (
+            local_annual_pace_points(
+                ROOT / "local_data",
+                lag_seconds=10,
+                monthly_activity_types=fetch_manga_activity_types(connection),
+                through_date=generated_at.date(),
+            )["manga"]
+            if args.local_monthly_pace else None
+        )
         report = render(
             fetch_rows(connection),
             project_seconds,
@@ -3297,6 +3422,7 @@ def main():
             derived_data=derived_data,
             project_recent_seconds=project_recent_seconds,
             project_sessions=project_sessions,
+            monthly_pace_points=monthly_pace_points,
         )
     finally:
         connection.close()

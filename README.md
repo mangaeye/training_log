@@ -20,6 +20,8 @@ python -m ipykernel install --user --name garmin-project
 python sync_garmin_to_supabase.py --days 7
 ```
 
+The sync and report apply schema updates automatically, including widening existing sport-type IDs and foreign keys to 64 bits. The database user must have permission to alter those tables and their sequence.
+
 The sync upserts daily summaries, activities, sport totals, raw API payloads, and running heart-rate zone times. Garmin's native zones 1 and 2 are presented as Easy, zone 3 as Tempo, zone 4 as Threshold, and zone 5 as Above threshold. Zone times are stored as seconds in `activities.hr_zone_seconds`. It skips finalized historical dates, refreshes today on every run while the day is in progress, and finalizes yesterday once. The `daily_summaries.is_final` marker prevents repeated fetching of completed days.
 
 The sync and report use `Australia/Melbourne` to determine the current date, including on GitHub Actions runners. Explicit sync date arguments remain unchanged.
@@ -52,6 +54,14 @@ GitHub Pages visibility is controlled by GitHub organization and repository sett
 
 Detailed Garmin activity JSON is kept locally in `local_data/` and is excluded from Git. The public report does not need the raw files: long-term calculations are exported as derived values to `site/report_data.json`.
 
+To sync Supabase and backfill missing running activity details for both configured accounts from 23 September 2026 through today, run:
+
+```powershell
+.\.venv\Scripts\python.exe .\sync_garmin_to_supabase.py --backfill-missing-details
+```
+
+The backfill checks Garmin for activities and leaves existing local detail files unchanged. Use `--start-date` and `--end-date` to select a different range. This requires Garmin tokens and `SUPABASE_DB_URL`; accounts without a token are skipped.
+
 When raw Garmin data has changed, refresh the derived data:
 
 ```powershell
@@ -60,11 +70,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update_report_data.ps1
 
 This reads the private local raw files and updates only the derived JSON. It does not run a Garmin sync.
 
-To rebuild the local private page from the existing derived data, without rescanning raw files:
+To rebuild the local private page, including manga's monthly Pace vs Heart Rate card:
 
 ```powershell
-.\.venv\Scripts\python.exe build_report.py --output local_site\index.html
+.\.venv\Scripts\python.exe build_report.py --output local_site\index.html --local-monthly-pace
 ```
+
+The local-only card groups running details from 1 January 2026 by month. It includes runs longer than 20 minutes and excludes the first 10 minutes of each run, using the same 10-second heart-rate lag as the annual chart. Activity types come from Supabase; if a local activity is missing there, sync it before rebuilding. The raw details are never added to the published report data.
 
 To refresh derived data and rebuild the published GitHub Pages files in one step:
 

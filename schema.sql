@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS sport_types (
-    id SMALLSERIAL PRIMARY KEY,
+    id BIGSERIAL PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     category TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS activities (
     id BIGSERIAL PRIMARY KEY,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     garmin_activity_id TEXT NOT NULL UNIQUE,
-    sport_type_id SMALLINT NOT NULL REFERENCES sport_types(id),
+    sport_type_id BIGINT NOT NULL REFERENCES sport_types(id),
     activity_name TEXT,
     start_time TIMESTAMPTZ NOT NULL,
     activity_type TEXT,
@@ -100,13 +100,48 @@ CREATE TABLE IF NOT EXISTS daily_sport_totals (
     id BIGSERIAL PRIMARY KEY,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     summary_date DATE NOT NULL,
-    sport_type_id SMALLINT NOT NULL REFERENCES sport_types(id),
+    sport_type_id BIGINT NOT NULL REFERENCES sport_types(id),
     activity_count INTEGER NOT NULL DEFAULT 0,
     total_distance_meters REAL NOT NULL DEFAULT 0,
     total_duration_seconds INTEGER NOT NULL DEFAULT 0,
     total_calories INTEGER NOT NULL DEFAULT 0,
     UNIQUE(user_id, summary_date, sport_type_id)
 );
+
+DO $sport_types_migration$
+DECLARE
+    sequence_name TEXT := pg_get_serial_sequence('sport_types', 'id');
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'sport_types'::regclass
+          AND attname = 'id' AND atttypid <> 'bigint'::regtype
+    ) THEN
+        ALTER TABLE sport_types ALTER COLUMN id TYPE BIGINT;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'activities'::regclass
+          AND attname = 'sport_type_id' AND atttypid <> 'bigint'::regtype
+    ) THEN
+        ALTER TABLE activities ALTER COLUMN sport_type_id TYPE BIGINT;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'daily_sport_totals'::regclass
+          AND attname = 'sport_type_id' AND atttypid <> 'bigint'::regtype
+    ) THEN
+        ALTER TABLE daily_sport_totals ALTER COLUMN sport_type_id TYPE BIGINT;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_sequence
+        WHERE seqrelid = sequence_name::regclass
+          AND (seqtypid <> 'bigint'::regtype OR seqmax = 32767)
+    ) THEN
+        EXECUTE format('ALTER SEQUENCE %s AS bigint NO MAXVALUE', sequence_name);
+    END IF;
+END
+$sport_types_migration$;
 
 CREATE INDEX IF NOT EXISTS idx_activities_user_start_time
     ON activities(user_id, start_time DESC);
@@ -128,7 +163,8 @@ CREATE INDEX IF NOT EXISTS idx_daily_sport_totals_sport_type
 
 -- Optional seed rows for common Garmin sport categories
 INSERT INTO sport_types (name, category)
-VALUES
+SELECT seed.name, seed.category
+FROM (VALUES
     ('running', 'cardio'),
     ('cycling', 'cardio'),
     ('walking', 'cardio'),
@@ -138,6 +174,8 @@ VALUES
     ('strength_training', 'strength'),
     ('yoga', 'wellness'),
     ('other', 'other')
+) AS seed(name, category)
+WHERE NOT EXISTS (SELECT 1 FROM sport_types WHERE name = seed.name)
 ON CONFLICT (name) DO NOTHING;
 
 -- Pick-and-mix workout blocks, edited client-side via Supabase Auth.

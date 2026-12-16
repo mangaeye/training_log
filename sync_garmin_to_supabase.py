@@ -39,16 +39,20 @@ def load_env_file():
         os.environ.setdefault(key.strip(), value.strip().strip('"'))
 
 
-def save_activity_details(account_name: str, activity_date: date, activity_id: str, details):
-    output_dir = (
+def activity_details_path(account_name: str, activity_date: date, activity_id: str) -> Path:
+    return (
         ROOT
         / os.getenv("GARMIN_LOCAL_DATA_DIR", "local_data")
         / "garmin_details"
         / account_name
         / activity_date.isoformat()
+        / f"{activity_id}.json"
     )
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = output_dir / f"{activity_id}.json"
+
+
+def save_activity_details(account_name: str, activity_date: date, activity_id: str, details):
+    output_path = activity_details_path(account_name, activity_date, activity_id)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(details, ensure_ascii=True, indent=2),
         encoding="utf-8",
@@ -342,6 +346,14 @@ def upsert_user(
 
 
 def get_sport_type_id(cur, sport: str) -> int:
+    category = category_for_sport(sport)
+    cur.execute(
+        "UPDATE sport_types SET category = %s WHERE name = %s RETURNING id",
+        (category, sport),
+    )
+    existing = cur.fetchone()
+    if existing is not None:
+        return existing[0]
     cur.execute(
         """
         INSERT INTO sport_types (name, category)
@@ -349,7 +361,7 @@ def get_sport_type_id(cur, sport: str) -> int:
         ON CONFLICT (name) DO UPDATE SET category = EXCLUDED.category
         RETURNING id
         """,
-        (sport, category_for_sport(sport)),
+        (sport, category),
     )
     return cur.fetchone()[0]
 
@@ -705,6 +717,34 @@ def sync_range(
         )
 
 
+def backfill_missing_details(start_date: date, end_date: date):
+    for account_name in ACCOUNT_NAMES:
+        garmin = init_garmin(account_name)
+        if garmin is None:
+            continue
+        activities = garmin.get_activities_by_date(
+            start_date.isoformat(), end_date.isoformat(), sortorder="asc"
+        ) or []
+        saved = 0
+        for activity in activities:
+            if activity_type_key(activity) != "running":
+                continue
+            activity_id = activity.get("activityId")
+            start_time = activity.get("startTimeLocal")
+            if activity_id is None or not isinstance(start_time, str):
+                raise ValueError(f"Running activity for {account_name} is missing its ID or local start time.")
+            activity_date = date.fromisoformat(start_time[:10])
+            if not start_date <= activity_date <= end_date:
+                raise ValueError(f"Running activity {activity_id} is outside the requested date range.")
+            activity_id = str(activity_id)
+            if activity_details_path(account_name, activity_date, activity_id).is_file():
+                continue
+            details = garmin.get_activity_details(activity_id)
+            save_activity_details(account_name, activity_date, activity_id, details)
+            saved += 1
+        print(f"[{account_name}] Saved {saved} missing running activity details.")
+
+
 def main():
     load_env_file()
     parser = argparse.ArgumentParser(description="Sync Garmin Connect data to Supabase.")
@@ -725,10 +765,17 @@ def main():
         action="store_true",
         help="Save fetched activity-detail JSON under local_data; opt-in and local-only.",
     )
+    parser.add_argument(
+        "--backfill-missing-details",
+        action="store_true",
+        help="After syncing, save missing running activity details in the requested date range.",
+    )
     args = parser.parse_args()
 
     today = datetime.now(REPORT_TIMEZONE).date()
     end_date = args.end_date or today
+    if args.save_details and args.backfill_missing_details:
+        parser.error("--save-details cannot be combined with --backfill-missing-details")
     if args.start_date and args.days is not None:
         parser.error("use either --start-date or --days, not both")
     if args.days is not None:
@@ -736,7 +783,9 @@ def main():
             parser.error("--days must be at least 1")
         start_date = end_date - timedelta(days=args.days - 1)
     else:
-        start_date = args.start_date or date(2026, 9, 1)
+        start_date = args.start_date or (
+            date(2026, 9, 23) if args.backfill_missing_details else date(2026, 9, 1)
+        )
     if start_date > end_date:
         parser.error("--start-date must be on or before --end-date")
 
@@ -748,6 +797,8 @@ def main():
             save_details=args.save_details,
             today=today,
         )
+        if args.backfill_missing_details:
+            backfill_missing_details(start_date, end_date)
     except (GarminConnectTooManyRequestsError, GarminConnectAuthenticationError) as exc:
         print(f"Garmin authentication/rate-limit error: {exc}", file=sys.stderr)
         raise SystemExit(1)
