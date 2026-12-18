@@ -1,10 +1,101 @@
+import base64
+import json
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from unittest.mock import DEFAULT, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
+import psycopg2
+from garminconnect import GarminConnectAuthenticationError
+
 import sync_garmin_to_supabase as sync
+
+
+def make_token(issued_at):
+    def encode(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+    access_token = f"{encode({'alg': 'RS256'})}.{encode({'iat': issued_at})}.signature"
+    return json.dumps({"di_token": access_token, "di_refresh_token": "refresh", "di_client_id": "client"})
+
+
+class TokenStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(sync._persisted_tokens.clear)
+        self.tokenstore = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tokenstore.cleanup)
+        env = patch.dict("os.environ", {"GARMINTOKENS_MANGA": self.tokenstore.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def write_file_token(self, token):
+        (sync.Path(self.tokenstore.name) / sync.TOKEN_FILE_NAME).write_text(token)
+
+    def init_with(self, stored, login_side_effect=None):
+        garmin = MagicMock()
+        garmin.login.side_effect = login_side_effect
+        with patch.object(sync, "load_stored_token", return_value=stored), \
+                patch.object(sync, "Garmin", return_value=garmin), \
+                patch.object(sync, "persist_garmin_tokens") as persist:
+            return sync.init_garmin("manga"), garmin, persist
+
+    def test_issue_time_is_read_and_unreadable_tokens_rank_last(self):
+        self.assertEqual(sync.token_issued_at(make_token(1234)), 1234.0)
+        for unreadable in ("not json", "[]", json.dumps({"di_token": None}), json.dumps({"di_token": "a.b.c"})):
+            self.assertEqual(sync.token_issued_at(unreadable), float("-inf"))
+
+    def test_newer_stored_token_beats_a_stale_file_token(self):
+        self.write_file_token(make_token(100))
+        stored = make_token(200)
+        result, garmin, persist = self.init_with(stored)
+        self.assertIs(result, garmin)
+        garmin.login.assert_called_once_with(stored)
+        persist.assert_called_once_with("manga", garmin)
+
+    def test_newer_file_token_beats_a_stale_stored_token_and_is_logged_in_by_path(self):
+        self.write_file_token(make_token(300))
+        _, garmin, _ = self.init_with(make_token(200))
+        garmin.login.assert_called_once_with(self.tokenstore.name)
+
+    def test_rejected_newest_token_falls_back_to_the_other(self):
+        self.write_file_token(make_token(100))
+        stored = make_token(200)
+        garmins = [MagicMock(), MagicMock()]
+        garmins[0].login.side_effect = GarminConnectAuthenticationError("rejected")
+        with patch.object(sync, "load_stored_token", return_value=stored), \
+                patch.object(sync, "Garmin", side_effect=garmins), \
+                patch.object(sync, "persist_garmin_tokens"):
+            result = sync.init_garmin("manga")
+        self.assertIs(result, garmins[1])
+        garmins[0].login.assert_called_once_with(stored)
+        garmins[1].login.assert_called_once_with(self.tokenstore.name)
+
+    def test_all_tokens_rejected_fails_explicitly(self):
+        self.write_file_token(make_token(100))
+        with self.assertRaisesRegex(RuntimeError, "Saved Garmin token login failed for manga"):
+            self.init_with(make_token(200), GarminConnectAuthenticationError("rejected"))
+
+    def test_no_saved_token_skips_the_account(self):
+        result, garmin, _ = self.init_with(None)
+        self.assertIsNone(result)
+        garmin.login.assert_not_called()
+
+    def test_tokens_are_saved_only_when_they_change(self):
+        garmin = MagicMock()
+        garmin.client.dumps.side_effect = ["one", "one", "two"]
+        with patch.object(sync, "save_stored_token") as save:
+            for _ in range(3):
+                sync.persist_garmin_tokens("manga", garmin)
+        self.assertEqual(save.call_args_list, [call("manga", "one"), call("manga", "two")])
+
+    def test_failed_save_warns_without_failing_and_is_retried(self):
+        garmin = MagicMock()
+        garmin.client.dumps.return_value = "token"
+        with patch.object(sync, "save_stored_token", side_effect=psycopg2.OperationalError("down")) as save:
+            sync.persist_garmin_tokens("manga", garmin)
+            sync.persist_garmin_tokens("manga", garmin)
+        self.assertEqual(save.call_count, 2)
 
 
 class SportTypeTests(unittest.TestCase):
@@ -34,7 +125,7 @@ class SyncTimezoneTests(unittest.TestCase):
         names = (
             "datetime", "load_env_file", "init_garmin", "get_connection",
             "ensure_schema", "upsert_user", "existing_summary_statuses",
-            "upsert_daily_summary", "sync_day_activities",
+            "upsert_daily_summary", "sync_day_activities", "persist_garmin_tokens",
         )
         with patch.multiple(sync, create=True, **{name: DEFAULT for name in names}) as mocks:
             mocks["datetime"].now.side_effect = lambda tz: instant.astimezone(tz)
@@ -60,6 +151,7 @@ class SyncTimezoneTests(unittest.TestCase):
             [date(2026, 12, 6), date(2026, 12, 7)],
         )
         connection.commit.assert_called_once_with()
+        mocks["persist_garmin_tokens"].assert_called_once_with("manga", garmin)
 
     def test_explicit_end_date_is_preserved(self):
         instant = datetime(2026, 12, 6, 23, 19, tzinfo=timezone.utc)

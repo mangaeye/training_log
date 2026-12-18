@@ -178,6 +178,32 @@ FROM (VALUES
 WHERE NOT EXISTS (SELECT 1 FROM sport_types WHERE name = seed.name)
 ON CONFLICT (name) DO NOTHING;
 
+-- Latest Garmin login tokens per account, so refreshed tokens survive the
+-- ephemeral GitHub Actions runners. These are credentials: row level security
+-- is enabled with no policies and the Supabase API roles are revoked, so only
+-- the direct database connection used by the sync can read or write them.
+CREATE TABLE IF NOT EXISTS garmin_token_store (
+    account_name TEXT PRIMARY KEY,
+    token_json TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE garmin_token_store ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE garmin_token_store FROM PUBLIC;
+
+DO $garmin_token_store_privileges$
+DECLARE
+    api_role TEXT;
+BEGIN
+    FOREACH api_role IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = api_role) THEN
+            EXECUTE format('REVOKE ALL ON TABLE garmin_token_store FROM %I', api_role);
+        END IF;
+    END LOOP;
+END
+$garmin_token_store_privileges$;
+
 -- Pick-and-mix workout blocks, edited client-side via Supabase Auth.
 -- duration_weeks lets a block cover any length (one week, two weeks, etc.).
 CREATE TABLE IF NOT EXISTS program_blocks (

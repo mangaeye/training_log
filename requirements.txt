@@ -1,7 +1,7 @@
 jupyter
 notebook
 ipykernel
-garminconnect>=0.3.15
+garminconnect==0.3.22
 pandas
 matplotlib
 numpy

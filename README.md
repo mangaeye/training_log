@@ -46,7 +46,15 @@ The Long Run map and distance use the route in `muctovenice.kml`. Progress start
 
 When starting the workflow manually (Actions tab → "Build and publish Garmin report" → Run workflow), you can tick **Skip the Garmin sync** to rebuild and redeploy the site straight from whatever is already in Supabase, without calling the Garmin API. This is useful while developing report/site changes, since it avoids unnecessary Garmin API calls and finishes faster; scheduled runs always sync as normal.
 
-For the workflow, add `SUPABASE_DB_URL` and whichever account token secrets are available: `GARMINTOKENS_MANGA_B64` and/or `GARMINTOKENS_CHIPS_B64`. These are Base64-encoded contents of each account's local `garmin_tokens.json`. An account with no token file is skipped, while the report build continues; an account with no synced data displays `No successful Garmin data fetch recorded`. Password login is intentionally disabled in the sync script. Do not commit `.env` or token files. The report stores both accounts separately and provides a manga/chips toggle.
+For the workflow, add `SUPABASE_DB_URL` and whichever account token secrets are available: `GARMINTOKENS_MANGA_B64` and/or `GARMINTOKENS_CHIPS_B64`. These are Base64-encoded contents of each account's local `garmin_tokens.json`. An account with no token in either the secret or Supabase is skipped, while the report build continues; an account with no synced data displays `No successful Garmin data fetch recorded`. Password login is intentionally disabled in the sync script. Do not commit `.env` or token files. The report stores both accounts separately and provides a manga/chips toggle.
+
+#### How Garmin tokens are kept fresh
+
+GitHub secrets are only a snapshot, but Garmin refreshes tokens while they are used. The sync therefore stores each account's latest token in the `garmin_token_store` table in Supabase, after logging in and again when the sync finishes. The table has row level security enabled with no policies and no access for the Supabase `anon` and `authenticated` roles, so only the direct database connection in `SUPABASE_DB_URL` can read it. Treat that connection string as a credential.
+
+At the start of each run the sync considers the token from Supabase and the token file restored from the secret (or `~/.garminconnect`), and tries the one issued most recently first. If it is rejected, it tries the other. A stale secret therefore no longer overrides a newer stored token, and a token you have just created locally takes over immediately.
+
+If a login is rejected for every saved token, create a new one with `bootstrap_manga_token.py` or `bootstrap_chips_token.py` and update the matching GitHub secret. The next run stores it in Supabase. Keep `garminconnect` pinned in `requirements.txt` and use the same version locally, so token handling behaves the same here and on GitHub.
 
 GitHub Pages visibility is controlled by GitHub organization and repository settings. A private repository does not automatically make a Pages site private on every GitHub plan, so check the Pages visibility setting before publishing personal health data.
 

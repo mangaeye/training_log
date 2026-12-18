@@ -1,4 +1,5 @@
 import argparse
+import base64
 import contextlib
 import json
 import logging
@@ -22,6 +23,10 @@ from report_config import REPORT_TIMEZONE
 ROOT = Path(__file__).resolve().parent
 logging.getLogger("garminconnect").setLevel(logging.CRITICAL)
 ACCOUNT_NAMES = ("manga", "chips")
+TOKEN_FILE_NAME = "garmin_tokens.json"
+# Tokens last written to Supabase by this process, to skip redundant writes.
+_persisted_tokens: dict[str, str] = {}
+_token_store_ready = False
 # Activities such as rucking are often retyped in Garmin Connect after the day
 # is finalized, so recent days have their activities re-fetched on every run.
 RECENT_ACTIVITY_REFRESH_DAYS = 14
@@ -272,26 +277,127 @@ def category_for_sport(sport: str) -> str:
     return "other"
 
 
+def token_issued_at(token_json: str) -> float:
+    """Return the access token's issue time, or -inf if it cannot be read."""
+    try:
+        parts = json.loads(token_json)["di_token"].split(".")
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        issued_at = json.loads(base64.urlsafe_b64decode(payload))["iat"]
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return float("-inf")
+    if isinstance(issued_at, bool) or not isinstance(issued_at, (int, float)):
+        return float("-inf")
+    return float(issued_at)
+
+
+def ensure_token_store(conn) -> None:
+    global _token_store_ready
+    if _token_store_ready:
+        return
+    with conn.cursor() as cur:
+        ensure_schema(cur)
+    conn.commit()
+    _token_store_ready = True
+
+
+def load_stored_token(account_name: str) -> str | None:
+    try:
+        with contextlib.closing(get_connection()) as conn:
+            ensure_token_store(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT token_json FROM garmin_token_store WHERE account_name = %s",
+                    (account_name,),
+                )
+                row = cur.fetchone()
+    except (psycopg2.Error, RuntimeError) as exc:
+        print(
+            f"WARNING: could not read the stored Garmin token for {account_name}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    return row[0] if row else None
+
+
+def save_stored_token(account_name: str, token_json: str) -> None:
+    with contextlib.closing(get_connection()) as conn:
+        ensure_token_store(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO garmin_token_store (account_name, token_json)
+                VALUES (%s, %s)
+                ON CONFLICT (account_name) DO UPDATE SET
+                    token_json = EXCLUDED.token_json,
+                    updated_at = NOW()
+                """,
+                (account_name, token_json),
+            )
+        conn.commit()
+
+
+def persist_garmin_tokens(account_name: str, garmin: Garmin) -> None:
+    """Save the current tokens, which may have been refreshed during this run."""
+    token_json = garmin.client.dumps()
+    if _persisted_tokens.get(account_name) == token_json:
+        return
+    try:
+        save_stored_token(account_name, token_json)
+    except (psycopg2.Error, RuntimeError) as exc:
+        # The sync itself succeeded, so a failed save must not fail the run.
+        print(
+            f"WARNING: could not save the Garmin token for {account_name}; "
+            f"the next run may start from an older token: {exc}",
+            file=sys.stderr,
+        )
+        return
+    _persisted_tokens[account_name] = token_json
+
+
 def init_garmin(account_name: str) -> Garmin | None:
     account_key = account_name.upper()
     default_tokenstore = "~/.garminconnect" if account_name == "manga" else f"~/.garminconnect/{account_name}"
     tokenstore = os.getenv(f"GARMINTOKENS_{account_key}", default_tokenstore)
     tokenstore_path = Path(tokenstore).expanduser()
+    token_file = tokenstore_path / TOKEN_FILE_NAME
 
-    if not (tokenstore_path / "garmin_tokens.json").is_file():
-        print(f"No Garmin token file found for {account_name}; skipping Garmin sync for this account.")
+    # (source, token JSON, value passed to Garmin.login). A token file is
+    # logged in by path so the library keeps that file updated, as before.
+    candidates = []
+    stored_token = load_stored_token(account_name)
+    if stored_token:
+        candidates.append(("Supabase", stored_token, stored_token))
+    if token_file.is_file():
+        candidates.append(
+            ("the token file", token_file.read_text(encoding="utf-8"), str(tokenstore_path))
+        )
+    if not candidates:
+        print(f"No Garmin token found for {account_name}; skipping Garmin sync for this account.")
         return None
 
-    try:
-        garmin = Garmin()
-        garmin.login(str(tokenstore_path))
-        print("Logged in using saved Garmin tokens.")
+    # The newest token wins, so a stale GitHub secret never overrides a token
+    # that a later run refreshed. A freshly created token always wins.
+    candidates.sort(key=lambda candidate: token_issued_at(candidate[1]), reverse=True)
+
+    last_error = None
+    for source, _, login_argument in candidates:
+        try:
+            garmin = Garmin()
+            garmin.login(login_argument)
+        except (GarminConnectAuthenticationError, GarminConnectConnectionError) as exc:
+            print(
+                f"The saved Garmin token from {source} was rejected for {account_name}.",
+                file=sys.stderr,
+            )
+            last_error = exc
+            continue
+        print(f"Logged in using saved Garmin tokens from {source}.")
+        persist_garmin_tokens(account_name, garmin)
         return garmin
-    except (GarminConnectAuthenticationError, GarminConnectConnectionError) as exc:
-        raise RuntimeError(
-            f"Saved Garmin token login failed for {account_name}; "
-            "password login is disabled. Refresh the token locally."
-        ) from exc
+    raise RuntimeError(
+        f"Saved Garmin token login failed for {account_name}; "
+        "password login is disabled. Refresh the token locally."
+    ) from last_error
 
 
 def get_connection():
@@ -690,6 +796,7 @@ def sync_account(
         raise
     finally:
         conn.close()
+        persist_garmin_tokens(account_name, garmin)
     print(
         f"[{account_name}] Synced {summary_count} daily summaries and "
         f"{activity_count} activities from {start_date} through {end_date}; "
